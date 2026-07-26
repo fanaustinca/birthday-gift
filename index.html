@@ -386,6 +386,7 @@
       <button class="tool-btn" data-tool="cream" title="Pipe whipped cream">☁️<span>Cream</span></button>
       <button class="tool-btn" data-tool="chip" title="Drop chocolate chips">🍪<span>Chips</span></button>
       <button class="tool-btn" data-tool="sprinkle" title="Drop sprinkles">🌈<span>Sprinkle</span></button>
+      <button class="tool-btn" data-tool="eat" title="Take a bite">😋<span>Eat</span></button>
       <button class="tool-btn reset" data-tool="reset" title="Start over">🧽<span>Reset</span></button>
     </div>
   </div>
@@ -810,6 +811,16 @@
     let layers = 0;
     let activeTool = null;
 
+    function bucketOf(x){
+      return Math.min(buckets-1, Math.max(0, Math.floor(x/bucketPx)));
+    }
+    const breadMinB = bucketOf(breadLeft);
+    const breadMaxB = bucketOf(breadRight-1);
+
+    // bread height per column (px) — a bite can eat into this locally,
+    // so the sponge is a profile, not a fixed block
+    let breadHeight = new Array(buckets).fill(0);
+
     // fluids — continuously simulated, one height array per liquid, stacked
     // bottom-to-top as chocolate -> milk -> cream
     let choc = new Array(buckets).fill(0);
@@ -825,18 +836,15 @@
     let granularHeight = new Array(buckets).fill(0);
     const REPOSE = bucketPx*0.85;
     const FOOTPRINT = { chip:bucketPx*1.05, sprinkle:bucketPx*0.32 };
+    const biteDepth = breadLayerH*1.15;
+    const biteRadiusB = 4;
 
-    function bucketOf(x){
-      return Math.min(buckets-1, Math.max(0, Math.floor(x/bucketPx)));
-    }
     function wallRange(){
-      if(layers>0) return [bucketOf(breadLeft), bucketOf(breadRight-1)];
+      if(layers>0) return [breadMinB, breadMaxB];
       return [0, buckets-1];
     }
     function baseSurfaceY(bi){
-      const colCenter = (bi+0.5)*bucketPx;
-      if(layers>0 && colCenter>=breadLeft && colCenter<=breadRight) return plateY-layers*breadLayerH;
-      return plateY;
+      return plateY - breadHeight[bi];
     }
     function liquidTopY(bi){
       return baseSurfaceY(bi) - choc[bi] - milk[bi] - cream[bi];
@@ -844,16 +852,6 @@
     function pileTopY(bi){
       return liquidTopY(bi) - granularHeight[bi];
     }
-    function roundRect(c,x,y,w,h,r){
-      c.beginPath();
-      c.moveTo(x+r,y);
-      c.arcTo(x+w,y,x+w,y+h,r);
-      c.arcTo(x+w,y+h,x,y+h,r);
-      c.arcTo(x,y+h,x,y,r);
-      c.arcTo(x,y,x+w,y,r);
-      c.closePath();
-    }
-
     function redrawBase(){
       baseCtx.clearRect(0,0,width,height);
 
@@ -875,18 +873,51 @@
       baseCtx.lineWidth = height*0.006;
       baseCtx.stroke();
 
-      for(let i=0;i<layers;i++){
-        const yTop = plateY-(i+1)*breadLayerH;
-        const yBot = plateY-i*breadLayerH;
-        const grad = baseCtx.createLinearGradient(0,yTop,0,yBot);
+      let anyBread = false;
+      for(let i=breadMinB;i<=breadMaxB;i++) if(breadHeight[i]>0.5){ anyBread=true; break; }
+      if(anyBread){
+        const pts = [];
+        for(let i=breadMinB;i<=breadMaxB;i++) pts.push({x:(i+0.5)*bucketPx, y:plateY-breadHeight[i]});
+        baseCtx.save();
+        baseCtx.beginPath();
+        baseCtx.moveTo(pts[0].x, plateY);
+        baseCtx.lineTo(pts[0].x, pts[0].y);
+        for(let i=1;i<pts.length;i++){
+          const prev=pts[i-1], cur=pts[i];
+          const midX=(prev.x+cur.x)/2, midY=(prev.y+cur.y)/2;
+          baseCtx.quadraticCurveTo(prev.x,prev.y,midX,midY);
+        }
+        baseCtx.lineTo(pts[pts.length-1].x, pts[pts.length-1].y);
+        baseCtx.lineTo(pts[pts.length-1].x, plateY);
+        baseCtx.closePath();
+        const topY = plateY-Math.max(...pts.map(p=>plateY-p.y));
+        const grad = baseCtx.createLinearGradient(0,topY,0,plateY);
         grad.addColorStop(0,'#f0c98a');
         grad.addColorStop(1,'#c9884f');
-        roundRect(baseCtx, breadLeft, yTop, breadW, yBot-yTop, height*0.025);
         baseCtx.fillStyle = grad;
         baseCtx.fill();
         baseCtx.strokeStyle = 'rgba(120,70,30,0.35)';
         baseCtx.lineWidth = 1;
         baseCtx.stroke();
+        baseCtx.restore();
+
+        // layer seam lines, only where enough bread remains to show them
+        baseCtx.save();
+        baseCtx.strokeStyle = 'rgba(120,70,30,0.3)';
+        baseCtx.lineWidth = 1;
+        for(let k=1;k<layers;k++){
+          const seamY = plateY-k*breadLayerH;
+          for(let i=breadMinB;i<=breadMaxB;i++){
+            if(breadHeight[i]>k*breadLayerH+height*0.01){
+              const x=(i+0.5)*bucketPx;
+              baseCtx.beginPath();
+              baseCtx.moveTo(x-bucketPx*0.5,seamY);
+              baseCtx.lineTo(x+bucketPx*0.5,seamY);
+              baseCtx.stroke();
+            }
+          }
+        }
+        baseCtx.restore();
       }
     }
     redrawBase();
@@ -894,11 +925,47 @@
     function addLayer(){
       if(layers>=3) return;
       layers++;
+      for(let i=breadMinB;i<=breadMaxB;i++) breadHeight[i]+=breadLayerH;
       redrawBase();
       labHint.textContent = layers>=3 ? 'Nice and tall! Now decorate it 🍫' : 'Add more bread or start decorating';
     }
+    function eatColumn(i, depth){
+      let remaining = depth;
+      while(remaining>0 && stacks[i].length>0){
+        const top = stacks[i][stacks[i].length-1];
+        if(top.footprint<=remaining+0.01){
+          stacks[i].pop();
+          granularHeight[i] = Math.max(0, granularHeight[i]-top.footprint);
+          remaining -= top.footprint;
+        } else {
+          top.footprint -= remaining;
+          granularHeight[i] = Math.max(0, granularHeight[i]-remaining);
+          remaining = 0;
+        }
+      }
+      if(remaining<=0) return;
+      let take = Math.min(remaining, cream[i]); cream[i]-=take; remaining-=take;
+      if(remaining<=0) return;
+      take = Math.min(remaining, milk[i]); milk[i]-=take; remaining-=take;
+      if(remaining<=0) return;
+      take = Math.min(remaining, choc[i]); choc[i]-=take; remaining-=take;
+      if(remaining<=0) return;
+      take = Math.min(remaining, breadHeight[i]); breadHeight[i]-=take;
+    }
+    function takeBiteAt(x){
+      const bc = bucketOf(x);
+      for(let i=bc-biteRadiusB;i<=bc+biteRadiusB;i++){
+        if(i<0||i>=buckets) continue;
+        const t = (i-bc)/biteRadiusB;
+        const profile = Math.sqrt(Math.max(0, 1-t*t));
+        if(profile<=0) continue;
+        eatColumn(i, biteDepth*profile);
+      }
+      redrawBase();
+    }
     function resetLab(){
       layers = 0;
+      breadHeight = new Array(buckets).fill(0);
       choc = new Array(buckets).fill(0);
       milk = new Array(buckets).fill(0);
       cream = new Array(buckets).fill(0);
@@ -1083,6 +1150,9 @@
       const p = toCanvasXY(e);
       if(activeTool==='chip' || activeTool==='sprinkle'){
         spawnDrop(activeTool, p.x);
+      } else if(activeTool==='eat'){
+        squirtPos = p;
+        takeBiteAt(p.x);
       } else {
         squirtPos = p;
         spawnLiquid(activeTool, p.x, p.y);
@@ -1102,7 +1172,8 @@
       milk:'Click and drag to pour milk glaze 🥛',
       cream:'Click and drag to pipe whipped cream ☁️',
       chip:'Click on the cake to drop a chip 🍪',
-      sprinkle:'Click on the cake to drop sprinkles 🌈'
+      sprinkle:'Click on the cake to drop sprinkles 🌈',
+      eat:'Click and drag to take a bite 😋'
     };
     toolButtons.forEach(btn=>{
       btn.addEventListener('click', ()=>{
@@ -1123,6 +1194,12 @@
           spawnCounter++;
           if(spawnCounter%2===0){
             spawnLiquid(activeTool, squirtPos.x+(Math.random()-0.5)*6, squirtPos.y+(Math.random()-0.5)*4);
+          }
+        }
+        if(isDown && squirtPos && activeTool==='eat'){
+          spawnCounter++;
+          if(spawnCounter%6===0){
+            takeBiteAt(squirtPos.x);
           }
         }
 
