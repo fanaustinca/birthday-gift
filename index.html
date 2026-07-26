@@ -798,10 +798,6 @@
     baseCanvas.width = width; baseCanvas.height = height;
     const baseCtx = baseCanvas.getContext('2d');
 
-    const toppingCanvas = document.createElement('canvas');
-    toppingCanvas.width = width; toppingCanvas.height = height;
-    const toppingCtx = toppingCanvas.getContext('2d');
-
     const plateY = height*0.84;
     const breadLayerH = height*0.12;
     const breadW = width*0.7;
@@ -809,21 +805,44 @@
     const breadRight = breadLeft+breadW;
     const buckets = 60;
     const bucketPx = width/buckets;
-    const maxPile = height*0.34;
-    let heightmap = new Array(buckets).fill(0);
+    const maxLiquidPile = height*0.22;
+    const maxGranularPile = height*0.16;
     let layers = 0;
     let activeTool = null;
 
+    // fluids — continuously simulated, one height array per liquid, stacked
+    // bottom-to-top as chocolate -> milk -> cream
+    let choc = new Array(buckets).fill(0);
+    let milk = new Array(buckets).fill(0);
+    let cream = new Array(buckets).fill(0);
+    // viscosity: how much of the height difference between neighboring
+    // columns levels out per relax iteration — higher = runnier liquid
+    const VISCOSITY = { chocolate:0.11, milk:0.34, cream:0.025 };
+
+    // granular solids (chips/sprinkles) — a per-bucket stack of discrete
+    // pieces that pile up and tumble downhill past an angle-of-repose
+    let stacks = Array.from({length:buckets}, ()=>[]);
+    let granularHeight = new Array(buckets).fill(0);
+    const REPOSE = bucketPx*0.85;
+    const FOOTPRINT = { chip:bucketPx*1.05, sprinkle:bucketPx*0.32 };
+
     function bucketOf(x){
       return Math.min(buckets-1, Math.max(0, Math.floor(x/bucketPx)));
+    }
+    function wallRange(){
+      if(layers>0) return [bucketOf(breadLeft), bucketOf(breadRight-1)];
+      return [0, buckets-1];
     }
     function baseSurfaceY(bi){
       const colCenter = (bi+0.5)*bucketPx;
       if(layers>0 && colCenter>=breadLeft && colCenter<=breadRight) return plateY-layers*breadLayerH;
       return plateY;
     }
-    function bump(bi, amount){
-      if(bi>=0 && bi<buckets) heightmap[bi] = Math.min(maxPile, heightmap[bi]+amount);
+    function liquidTopY(bi){
+      return baseSurfaceY(bi) - choc[bi] - milk[bi] - cream[bi];
+    }
+    function pileTopY(bi){
+      return liquidTopY(bi) - granularHeight[bi];
     }
     function roundRect(c,x,y,w,h,r){
       c.beginPath();
@@ -880,25 +899,16 @@
     }
     function resetLab(){
       layers = 0;
-      heightmap = new Array(buckets).fill(0);
-      active.length = 0;
+      choc = new Array(buckets).fill(0);
+      milk = new Array(buckets).fill(0);
+      cream = new Array(buckets).fill(0);
+      stacks = Array.from({length:buckets}, ()=>[]);
+      granularHeight = new Array(buckets).fill(0);
+      falling.length = 0;
       redrawBase();
-      toppingCtx.clearRect(0,0,width,height);
       labHint.textContent = 'Start with a layer of bread 🍞';
     }
 
-    function drawBlob(c,x,y,r,colorA,colorB,alpha){
-      c.save();
-      c.globalAlpha = alpha===undefined ? 1 : alpha;
-      const g = c.createRadialGradient(x-r*0.3,y-r*0.3,r*0.1,x,y,r);
-      g.addColorStop(0,colorA);
-      g.addColorStop(1,colorB);
-      c.fillStyle = g;
-      c.beginPath();
-      c.arc(x,y,r,0,Math.PI*2);
-      c.fill();
-      c.restore();
-    }
     function drawChip(c,x,y,rot){
       c.save();
       c.translate(x,y);
@@ -919,54 +929,140 @@
       c.translate(x,y);
       c.rotate(rot||0);
       c.fillStyle = color;
-      c.fillRect(-bucketPx*0.9,-bucketPx*0.22,bucketPx*1.8,bucketPx*0.44);
+      c.fillRect(-bucketPx*0.4,-bucketPx*0.11,bucketPx*0.8,bucketPx*0.22);
       c.restore();
     }
+    function drawGrain(c,p){
+      if(p.type==='chip') drawChip(c,p.x,p.y,p.rotation);
+      else drawSprinkle(c,p.x,p.y,p.rotation,p.color);
+    }
+    const dropletColors = {
+      chocolate:['#7a4726','#3d2314',1],
+      milk:['#fffaf0','#ffe9c2',0.9],
+      cream:['#ffffff','#e9e2d6',1]
+    };
+    function drawDroplet(c,x,y,type){
+      const [colorTop,colorBottom,alpha] = dropletColors[type];
+      c.save();
+      c.globalAlpha = alpha;
+      const g = c.createRadialGradient(x-bucketPx*0.3,y-bucketPx*0.3,bucketPx*0.1,x,y,bucketPx*1.1);
+      g.addColorStop(0,colorTop);
+      g.addColorStop(1,colorBottom);
+      c.fillStyle = g;
+      c.beginPath();
+      c.arc(x,y,bucketPx*1.05,0,Math.PI*2);
+      c.fill();
+      c.restore();
+    }
+    function drawFalling(c,p){
+      if(p.type==='chip'||p.type==='sprinkle') drawGrain(c,p);
+      else drawDroplet(c,p.x,p.y,p.type);
+    }
 
-    function drawParticle(c,p){
-      switch(p.type){
-        case 'chocolate': drawBlob(c,p.x,p.y,bucketPx*1.1,'#5a3018','#7a4726'); break;
-        case 'milk': drawBlob(c,p.x,p.y,bucketPx*1.2,'#fffdf5','#fff3df',0.85); break;
-        case 'cream': drawBlob(c,p.x,p.y,bucketPx*1.2,'#ffffff','#f2ece2'); break;
-        case 'chip': drawChip(c,p.x,p.y,p.rotation); break;
-        case 'sprinkle': drawSprinkle(c,p.x,p.y,p.rotation,p.color); break;
+    // ---------- liquids: smooth flowing pools, one filled band per type ----------
+    function relax(arr, k, minB, maxB){
+      for(let iter=0; iter<4; iter++){
+        for(let i=minB; i<maxB; i++){
+          const diff = arr[i]-arr[i+1];
+          const t = diff*k;
+          arr[i] -= t;
+          arr[i+1] += t;
+          if(arr[i]<0) arr[i]=0;
+          if(arr[i+1]<0) arr[i+1]=0;
+        }
+      }
+    }
+    function addLiquid(arr, bi, amount){
+      const total = choc[bi]+milk[bi]+cream[bi]+granularHeight[bi];
+      const room = Math.max(0, maxLiquidPile-total);
+      arr[bi] += Math.min(amount, room);
+    }
+    function drawLiquidLayer(baselineArr, heightArr, colorTop, colorBottom, alpha){
+      let any = false;
+      for(let i=0;i<buckets;i++) if(heightArr[i]>0.3){ any=true; break; }
+      if(!any) return;
+      visCtx.save();
+      if(alpha!==undefined) visCtx.globalAlpha = alpha;
+      const pts = [];
+      for(let i=0;i<buckets;i++){
+        pts.push({x:(i+0.5)*bucketPx, y:baselineArr[i]-heightArr[i]});
+      }
+      visCtx.beginPath();
+      visCtx.moveTo(pts[0].x, baselineArr[0]);
+      visCtx.lineTo(pts[0].x, pts[0].y);
+      for(let i=1;i<pts.length;i++){
+        const prev=pts[i-1], cur=pts[i];
+        const midX=(prev.x+cur.x)/2, midY=(prev.y+cur.y)/2;
+        visCtx.quadraticCurveTo(prev.x,prev.y,midX,midY);
+      }
+      visCtx.lineTo(pts[pts.length-1].x, pts[pts.length-1].y);
+      visCtx.lineTo(pts[pts.length-1].x, baselineArr[pts.length-1]);
+      visCtx.closePath();
+      let minY = Infinity;
+      pts.forEach(p=>{ if(p.y<minY) minY=p.y; });
+      const grad = visCtx.createLinearGradient(0,minY,0,Math.max(...baselineArr));
+      grad.addColorStop(0,colorTop);
+      grad.addColorStop(1,colorBottom);
+      visCtx.fillStyle = grad;
+      visCtx.fill();
+      visCtx.restore();
+    }
+    function drawLiquids(){
+      const chocBaseline = [], milkBaseline = [], creamBaseline = [];
+      for(let i=0;i<buckets;i++){
+        chocBaseline[i] = baseSurfaceY(i);
+        milkBaseline[i] = baseSurfaceY(i)-choc[i];
+        creamBaseline[i] = baseSurfaceY(i)-choc[i]-milk[i];
+      }
+      drawLiquidLayer(chocBaseline, choc, '#7a4726', '#3d2314');
+      drawLiquidLayer(milkBaseline, milk, '#fffaf0', '#ffe9c2', 0.9);
+      drawLiquidLayer(creamBaseline, cream, '#ffffff', '#e9e2d6');
+    }
+
+    // ---------- granular solids: piled dust that tumbles past its repose angle ----------
+    function granularRelax(minB, maxB){
+      for(let i=minB;i<maxB;i++){
+        const diff = granularHeight[i]-granularHeight[i+1];
+        if(diff>REPOSE && stacks[i].length>0){
+          const piece = stacks[i].pop();
+          granularHeight[i] = Math.max(0, granularHeight[i]-piece.footprint);
+          piece.homeBucket = i+1;
+          stacks[i+1].push(piece);
+          granularHeight[i+1] += piece.footprint;
+        } else if(diff< -REPOSE && stacks[i+1].length>0){
+          const piece = stacks[i+1].pop();
+          granularHeight[i+1] = Math.max(0, granularHeight[i+1]-piece.footprint);
+          piece.homeBucket = i;
+          stacks[i].push(piece);
+          granularHeight[i] += piece.footprint;
+        }
+      }
+    }
+    function drawGranular(){
+      for(let bi=0;bi<buckets;bi++){
+        const stack = stacks[bi];
+        let h = 0;
+        for(let j=0;j<stack.length;j++){
+          const piece = stack[j];
+          const targetX = (piece.homeBucket+0.5)*bucketPx;
+          if(piece.visX===undefined) piece.visX = targetX;
+          piece.visX += (targetX-piece.visX)*0.25;
+          const y = liquidTopY(bi) - h - piece.footprint/2;
+          drawGrain(visCtx, {type:piece.type, x:piece.visX, y, rotation:piece.rotation, color:piece.color});
+          h += piece.footprint;
+        }
       }
     }
 
-    function settle(p,bi){
-      switch(p.type){
-        case 'chocolate':
-          drawBlob(toppingCtx,p.x,p.y,bucketPx*1.3,'#4a2712','#6b3a1f');
-          bump(bi,2.2); bump(bi-1,0.9); bump(bi+1,0.9);
-          break;
-        case 'milk':
-          drawBlob(toppingCtx,p.x,p.y,bucketPx*1.5,'#fffaf0','#fff3df',0.85);
-          bump(bi,1.6); bump(bi-1,1.0); bump(bi+1,1.0); bump(bi-2,0.4); bump(bi+2,0.4);
-          break;
-        case 'cream':
-          drawBlob(toppingCtx,p.x,p.y,bucketPx*1.5,'#fffdfa','#f2ece2');
-          bump(bi,3.2); bump(bi-1,0.7); bump(bi+1,0.7);
-          break;
-        case 'chip':
-          drawChip(toppingCtx,p.x,p.y,p.rotation);
-          bump(bi,5);
-          break;
-        case 'sprinkle':
-          drawSprinkle(toppingCtx,p.x,p.y,p.rotation,p.color);
-          bump(bi,2.4);
-          break;
-      }
-    }
-
-    const active = [];
+    const falling = [];
     function spawnLiquid(type,x,y){
-      if(active.length>250) return;
-      active.push({type,x,y,vx:(Math.random()-0.5)*0.3,vy:0.5});
+      if(falling.length>250) return;
+      falling.push({type,x,y,vx:(Math.random()-0.5)*0.3,vy:0.5});
     }
     function spawnDrop(type,x){
-      if(active.length>250) return;
+      if(falling.length>250) return;
       const color = sprinkleColors[Math.floor(Math.random()*sprinkleColors.length)];
-      active.push({type,x,y:height*0.03,vx:(Math.random()-0.5)*0.6,vy:1,rotation:Math.random()*Math.PI,color});
+      falling.push({type,x,y:height*0.03,vx:(Math.random()-0.5)*0.6,vy:1,rotation:Math.random()*Math.PI,color});
     }
 
     let isDown = false;
@@ -1029,25 +1125,44 @@
             spawnLiquid(activeTool, squirtPos.x+(Math.random()-0.5)*6, squirtPos.y+(Math.random()-0.5)*4);
           }
         }
-        for(let i=active.length-1;i>=0;i--){
-          const p = active[i];
+
+        const [minB,maxB] = wallRange();
+        relax(choc, VISCOSITY.chocolate, minB, maxB);
+        relax(milk, VISCOSITY.milk, minB, maxB);
+        relax(cream, VISCOSITY.cream, minB, maxB);
+        granularRelax(minB, maxB);
+
+        for(let i=falling.length-1;i>=0;i--){
+          const p = falling[i];
           p.vy += gravity;
           p.x += p.vx;
           p.y += p.vy;
           const bi = bucketOf(p.x);
-          const groundY = baseSurfaceY(bi)-heightmap[bi];
+          let groundY, isGranular = (p.type==='chip'||p.type==='sprinkle');
+          groundY = isGranular ? pileTopY(bi) : liquidTopY(bi);
           if(p.y>=groundY){
-            p.y = groundY;
-            settle(p,bi);
-            active.splice(i,1);
+            if(isGranular){
+              const footprint = FOOTPRINT[p.type];
+              stacks[bi].push({type:p.type, rotation:p.rotation, color:p.color, footprint, homeBucket:bi, visX:p.x});
+              granularHeight[bi] = Math.min(maxGranularPile, granularHeight[bi]+footprint);
+            } else if(p.type==='chocolate'){
+              addLiquid(choc, bi, 2.6);
+            } else if(p.type==='milk'){
+              addLiquid(milk, bi, 2.0);
+            } else if(p.type==='cream'){
+              addLiquid(cream, bi, 3.0);
+            }
+            falling.splice(i,1);
           } else if(p.y>height+40 || p.x<-40 || p.x>width+40){
-            active.splice(i,1);
+            falling.splice(i,1);
           }
         }
+
         visCtx.clearRect(0,0,width,height);
         visCtx.drawImage(baseCanvas,0,0);
-        visCtx.drawImage(toppingCanvas,0,0);
-        active.forEach(p=>drawParticle(visCtx,p));
+        drawLiquids();
+        drawGranular();
+        falling.forEach(p=>drawFalling(visCtx,p));
       }
       requestAnimationFrame(tick);
     }
