@@ -834,8 +834,11 @@
     // pieces that pile up and tumble downhill past an angle-of-repose
     let stacks = Array.from({length:buckets}, ()=>[]);
     let granularHeight = new Array(buckets).fill(0);
-    const REPOSE = bucketPx*0.85;
     const FOOTPRINT = { chip:bucketPx*1.05, sprinkle:bucketPx*0.32 };
+    // must exceed a single chip's own footprint, or one lone chip next to an
+    // empty column reads as "too steep", hops over, then hops right back —
+    // an infinite every-frame ping-pong
+    const REPOSE = FOOTPRINT.chip*1.8;
     const biteDepth = breadLayerH*1.15;
     const biteRadiusB = 4;
 
